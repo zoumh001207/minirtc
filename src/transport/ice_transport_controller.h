@@ -15,7 +15,6 @@
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 #include "api/clock/clock.h"
@@ -25,20 +24,17 @@
 #include "audio_channel_send.h"
 #include "audio_decoder.h"
 #include "audio_encoder.h"
-#include "audio_jitter_buffer.h"
 #include "bitrate_prober.h"
 #include "clock/system_clock.h"
 #include "congestion_control.h"
 #include "congestion_control_feedback.h"
 #include "data_channel_receive.h"
 #include "data_channel_send.h"
-#include "desktop_startup.h"
 #include "encoder_input_timing.h"
 #include "ice_agent.h"
 #include "media_channel.h"
 #include "media_codec.h"
 #include "paced_sender.h"
-#include "rtp_fec.h"
 #include "srtp_engine.h"
 #include "task_queue.h"
 #include "task_queue_lock_free.h"
@@ -80,7 +76,7 @@ class IceTransportController
  public:
   void Create(bool offer_peer, std::string remote_user_id,
               rtp::PAYLOAD_TYPE video_codec_payload_type,
-              rtp::PAYLOAD_TYPE video_rtx_pt, bool hardware_acceleration,
+              bool video_rtx_enabled, bool hardware_acceleration,
               bool native_video_output,
               std::optional<uint8_t> video_abs_send_time_ext_id,
               std::optional<uint8_t> video_abs_recv_time_ext_id,
@@ -92,16 +88,13 @@ class IceTransportController
               std::function<void()> first_video_frame = {});
   void Destroy();
 
-  void SetHevcAggregation(bool enabled) { hevc_aggregation_ = enabled; }
-  void SetFecEnabled(VideoFecCapabilities video, bool audio,
-                     bool audio_red = false) {
-    video_fec_ = video;
-    media_config_.audio_fec_enabled = audio;
-    audio_red_negotiated_ = audio_red;
-  }
   // SRTP is negotiated from the local setting and the remote SDP before
   // Create() starts the media pipelines. Keep the controller in sync when the
   // remote peer does not advertise a DTLS fingerprint.
+  void SetFecEnabled(bool video, bool audio) {
+    video_fec_enabled_ = video;
+    media_config_.audio_fec_enabled = audio;
+  }
   void SetSrtpEnabled(bool enable_srtp) { enable_srtp_ = enable_srtp; }
   void SetAudioDataSrtpEnabled(bool enabled) {
     audio_data_srtp_enabled_ = enable_srtp_ && enabled;
@@ -110,6 +103,11 @@ class IceTransportController
   void SetFecMode(FecMode mode) { fec_mode_.store(mode); }
   // DTLS readiness is published only after the SRTP sessions are installed.
   bool IsSrtpActive() const { return dtls_ready_.load(); }
+  // Audio/data SRTP is active only when it was negotiated and DTLS is ready.
+  // IsSrtpActive() alone may describe a legacy video-only session.
+  bool IsAudioDataSrtpActive() const {
+    return dtls_ready_.load() && audio_data_srtp_enabled_;
+  }
   void PopulateVideoCodecStats(MiniRtcNetTrafficStats& stats);
 
   uint32_t AddVideoSendChannel(const std::string& channel_name);
@@ -121,7 +119,7 @@ class IceTransportController
   uint32_t AddVideoReceiveChannel(const std::string& channel_name,
                                   uint32_t ssrc, uint32_t rtx_ssrc = 0);
   uint32_t AddAudioReceiveChannel(const std::string& channel_name,
-                                  uint32_t ssrc, int channels = 1);
+                                  uint32_t ssrc);
   uint32_t AddDataReceiveChannel(const std::string& channel_name, uint32_t ssrc,
                                  bool reliable = false);
 
@@ -154,13 +152,11 @@ class IceTransportController
   void FullIntraRequestAllVideoStreams();
 
   void UpdateNetworkAvaliablity(bool network_available);
-  void SetRelayPath(bool relay_path, bool host_direct_path = false,
-                    int64_t rtt_ms = 0, size_t network_overhead_bytes = 28);
+  void SetRelayPath(bool relay_path, bool host_direct_path = false);
 
   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
 
-  int OnReceiveVideoRtpPacket(const char* data, size_t size, uint32_t ssrc,
-                              int64_t arrival_us);
+  int OnReceiveVideoRtpPacket(const char* data, size_t size, uint32_t ssrc);
   int OnReceiveAudioRtpPacket(const char* data, size_t size, uint32_t ssrc);
   int OnReceiveDataRtpPacket(const char* data, size_t size, uint32_t ssrc);
   int OnReceiveDataAckRtpPacket(const char* data, size_t size, uint32_t ssrc,
@@ -168,7 +164,7 @@ class IceTransportController
 
   void OnReceiveCompleteAudio(const char* data, size_t size,
                               const std::string& channel_name,
-                              uint16_t sequence, uint32_t timestamp, int red_distance);
+                              uint16_t sequence, uint32_t timestamp);
   void OnReceiveCompleteData(const char* data, size_t size,
                              const std::string& channel_name);
 
@@ -213,8 +209,7 @@ class IceTransportController
   void OnSentPacket(const webrtc::RtpPacketToSend& packet,
                     const PacketFeedbackRegistration& registration,
                     const webrtc::PacedPacketInfo& pacing_info);
-  void PostUpdates(webrtc::NetworkControlUpdate update,
-                   std::optional<webrtc::TimeDelta> route_burst = std::nullopt);
+  void PostUpdates(webrtc::NetworkControlUpdate update);
   void UpdateVideoBitrateAllocation();
   void UpdateFecProtection();
   void ResetFecAdaptation(bool reset_feedback = true);
@@ -235,68 +230,22 @@ class IceTransportController
  private:
   enum class StreamType { kAudio, kVideo, kData };
   std::function<int(const char*, size_t)> CreateUnpacedSendFunction(
-      StreamType type, bool bulk = false);
+      StreamType type);
   enum class StreamDirection { kSend, kReceive };
 
   // Each receive channel owns one counter. The output callback keeps its
   // reservation alive across asynchronous decode, including drops and resets.
   struct DecodeBacklog {
     std::atomic<int> pending{0};
-    std::atomic<bool> waiting{false};
-    // Submission order is local to one display. Captured timestamps can
-    // be recalibrated and are not suitable for ordering decoder callbacks.
-    uint64_t submitted = 1;  // RTP delivery thread only.
-    std::atomic<uint64_t> reference{1};
-    std::atomic<uint64_t> failed_reference{0};
-    std::atomic<uint64_t> presented{0};
-    std::weak_ptr<VideoChannelReceive> channel;
     int64_t last_submission_ms = 0;  // Accessed only on the RTP delivery thread.
   };
   struct DecodeReservation {
-    explicit DecodeReservation(const std::shared_ptr<DecodeBacklog>& backlog,
-                               bool keyframe = false)
-        : backlog(backlog), previously_pending(backlog->pending.fetch_add(1)),
-          sequence(++backlog->submitted),
-          reference(keyframe ? sequence : backlog->reference.load()) {
-      if (keyframe) backlog->reference.store(reference);
-    }
-
-    bool IsCurrent() const {
-      return reference > backlog->failed_reference.load();
-    }
-
-    // Only the first error in the current reference chain needs a FIR.
-    // Late completions from an older session cannot invalidate a newer IDR.
-    bool Invalidate() const {
-      if (sequence < backlog->presented.load()) return false;
-      auto failed = backlog->failed_reference.load();
-      while (reference > failed) {
-        if (backlog->failed_reference.compare_exchange_weak(failed, reference))
-          return reference == backlog->reference.load();
-      }
-      return false;
-    }
-
-    bool AcceptOutput() const {
-      if (!IsCurrent()) return false;
-      auto previous = backlog->presented.load();
-      while (sequence > previous &&
-             !backlog->presented.compare_exchange_weak(previous, sequence)) {}
-      // Some decoders drain several pictures in one Decode call.
-      return sequence >= previous && IsCurrent();
-    }
-    ~DecodeReservation() {
-      --backlog->pending;
-      if (backlog->waiting.exchange(false)) {
-        if (auto channel = backlog->channel.lock()) channel->NotifyDecoderReady();
-      }
-    }
+    explicit DecodeReservation(const std::shared_ptr<DecodeBacklog>& backlog)
+        : backlog(backlog), previously_pending(backlog->pending.fetch_add(1)) {}
+    ~DecodeReservation() { --backlog->pending; }
     std::shared_ptr<DecodeBacklog> backlog;
     const int previously_pending;
-    const uint64_t sequence;
-    const uint64_t reference;
   };
-  int MaxPendingDecodes() const;
   void OnReceiveCompleteFrame(std::unique_ptr<ReceivedFrame> received_frame,
                               const std::string& channel_name,
                               std::shared_ptr<DecodeReservation> reservation);
@@ -308,17 +257,11 @@ class IceTransportController
     std::optional<uint32_t> rtx_ssrc;
     StreamType type;
     StreamDirection direction;
-    MiniRtcAudioContentType audio_content_type = MiniRtcAudioContentTypeSpeech;
-    int audio_receive_channels = 1;
-    std::unique_ptr<AudioJitterBuffer> audio_jitter_buffer;
-    uint64_t audio_drain_generation = 0;  // Audio queue only.
-    std::atomic<int64_t> audio_red_until_ms{0};
-    std::atomic<int> audio_red_distance{1};
+    MiniRtcAudioContentType audio_content_type = MiniRtcAudioContentType::Speech;
 
     std::optional<int> target_width;
     std::optional<int> target_height;
     VideoResolutionLimits encoder_limits;  // published by the encode queue
-    std::pair<int, int> encoder_floor{};  // learned after a rejected downscale
     int source_width = 0;   // capture fitted to viewport and encoder limits
     int source_height = 0;  // aspect-ratio anchor for further adaptation
     std::optional<int64_t> last_active_time;
@@ -326,7 +269,6 @@ class IceTransportController
     std::optional<int> desired_target_bitrate;
     std::optional<int> applied_target_bitrate;
     bool bitrate_update_queued = false;
-    int64_t bitrate_retry_after_ms = 0;
     VideoEncoderRateControl video_rate_control;
     VideoSendDiagnostics video_send_diagnostics;
     EncoderInputCadence encoder_input_cadence;
@@ -335,13 +277,31 @@ class IceTransportController
     FecAdaptationController fec_controller;
     FecProtectionConfig fec_protection;
     int64_t fec_last_active_ms = -1;
-    DesktopStartup startup;
-    // Late encoder output may still reference a rejected frame.
-    bool awaiting_keyframe = false;
-    int64_t oversized_frame_retry_after_ms = 0;
-    int64_t last_keyframe_allocation_bps = 0;
-    std::optional<int64_t> last_keyframe_enqueue_us;
-    std::optional<std::pair<int, int>> last_keyframe_resolution;
+    bool startup_resolution_attempted = false;
+    bool startup_keyframe_pending = false;
+    int startup_keyframe_retry_count = 0;
+    int64_t startup_keyframe_started_ms = 0;
+    size_t regular_keyframe_size_budget_bytes = 0;
+    size_t keyframe_size_budget_bytes = 0;
+    int64_t next_keyframe_retry_log_ms = 0;
+    int64_t keyframe_retry_after_ms = 0;
+    size_t recovery_keyframe_budget_bytes = 0;
+    bool awaiting_budget_keyframe = false;
+    int keyframe_budget_retry_count = 0;
+    int64_t discarded_keyframe_capture_us = 0;
+    bool keyframe_limited_upgrade = false;
+    int64_t keyframe_failed_pixels = 0;
+    size_t keyframe_failed_bytes = 0;
+    int64_t keyframe_failure_ms = 0;
+    bool keyframe_same_resolution_retry = false;
+    struct KeyframeResolutionRecovery {
+      int width;
+      int height;
+      int64_t expires_ms;
+      double projected_bytes = 0;
+    };
+    std::optional<KeyframeResolutionRecovery> last_sent_keyframe;
+    std::optional<KeyframeResolutionRecovery> keyframe_resolution_recovery;
     uint64_t video_settings_generation = 0;
     bool initial_resolution_recovery = true;
     bool native_resolution_probe_attempted = false;
@@ -400,27 +360,7 @@ class IceTransportController
     std::atomic<uint64_t> pacer_rejected_expected_queue_only_total{0};
     std::atomic<uint64_t> pacer_rejected_oldest_wait_only_total{0};
     std::atomic<uint64_t> pacer_rejected_both_total{0};
-    // Replacing a waiting picture keeps the task's position among displays
-    // and its keyframe request. Protected by stream_senders_mutex_.
-    struct QueuedFrame {
-      RawFrame frame;
-      int64_t queued_ms;
-      uint64_t settings;
-    };
-    std::optional<QueuedFrame> queued_frame;
-    // The candidate never occupies the live input slot. Even a capture
-    // rejected by admission invalidates the old picture.
-    struct DetailRefresh {
-      RawFrame frame;
-      int64_t due_ms;
-      int remaining;
-      size_t bytes = 0;
-      EncoderQualityStats quality{};
-      bool queued = false;
-    };
-    uint64_t capture_serial = 0;
-    std::optional<DetailRefresh> detail_refresh;
-    std::optional<int64_t> last_encode_stall_ms;
+    bool encode_frame_queued = false;  // Protected by stream_senders_mutex_.
     std::atomic<uint64_t> encode_queue_dropped_frame_total{0};
     int64_t frame_admission_window_started_ms = 0;
     uint64_t frame_admission_window_capture_start = 0;
@@ -497,44 +437,11 @@ class IceTransportController
     std::atomic<int64_t> last_decode_us{0};
     std::atomic<bool> first_decoded_frame_seen{false};
     std::atomic<int> decode_inputs_without_output{0};
-    int64_t first_unanswered_decode_ms = 0;  // Decode queue only.
     int64_t last_decode_stall_request_ms = 0;
 
-    void ApplyEncoderFloor(int& width, int& height) const {
-      if (width < encoder_floor.first || height < encoder_floor.second) {
-        width = encoder_floor.first;
-        height = encoder_floor.second;
-      }
-    }
-
-    std::pair<int, int> FittedTarget(int max_pixels) const {
-      if (startup.pixel_limit)
-        max_pixels = std::min(max_pixels, startup.pixel_limit);
-      auto size = FitVideoResolution(source_width, source_height,
-                                     target_width.value_or(source_width),
-                                     target_height.value_or(source_height), {}, max_pixels);
-      ApplyEncoderFloor(size.first, size.second);
-      return size;
-    }
-
-    bool StartupExpired(int64_t now_ms) const {
-      return startup.pending &&
-             ((!startup.pixel_limit && resolution_upgrade_network_blocked) ||
-              now_ms - startup.started_ms >= DesktopStartup::kEncodeTimeoutMs);
-    }
-
-    void ResetStartup() {
-      const bool attempted = startup.attempted;
-      startup = {};
-      startup.attempted = attempted;
-    }
-
-    void InvalidateVideoReference() {
-      // Queued inputs and late encoder callbacks may still depend on
-      // the discarded reference frame.
-      detail_refresh.reset();
-      ++video_settings_generation;
-      awaiting_keyframe = true;
+    void FinishStartupKeyframe() {
+      startup_keyframe_pending = false;
+      keyframe_size_budget_bytes = regular_keyframe_size_budget_bytes;
     }
 
     void ResetPendingBandwidthMapping() {
@@ -650,10 +557,6 @@ class IceTransportController
     bool reliable;
   };
 
-  void MaybeRefreshDesktopDetail();
-  void EncodeDesktopDetail(const std::string& name,
-                           const std::shared_ptr<StreamContext>& context,
-                           uint64_t capture_serial);
   void PostVideoBitrateUpdate(
       const std::string& channel_name,
       const std::shared_ptr<StreamContext>& context,
@@ -666,16 +569,14 @@ class IceTransportController
   std::shared_ptr<MediaCodec> CreateVideoCodec(
       const std::shared_ptr<StreamContext>& context,
       int encode_width = 0, int encode_height = 0);
-  void DrainAudio(const std::shared_ptr<StreamContext>& context);
   bool CheckStreamContext(const std::string& channel_name,
                           const std::shared_ptr<StreamContext>& context,
                           StreamType expected);
   bool IsStreamActive(const StreamContext& context, int64_t now_ms,
                       bool include_capture = true) const;
-  void HoldStartupProbes(int64_t duration_ms);
   bool PrepareStartupKeyframe(const std::shared_ptr<StreamContext>& context,
                               int64_t frame_bitrate, bool* force_keyframe);
-  void ReduceKeyframeResolution(const std::shared_ptr<StreamContext>& context,
+  void NoteKeyframeBudgetFailure(const std::shared_ptr<StreamContext>& context,
                                  int retry_width, int retry_height);
   int OnVideoEncoded(const std::string& channel_name,
                      const std::shared_ptr<StreamContext>& context,
@@ -718,9 +619,7 @@ class IceTransportController
   bool enable_srtp_;
   bool audio_data_srtp_enabled_ = false;
   bool video_rtx_enabled_ = false;
-  bool hevc_aggregation_ = false;
-  VideoFecCapabilities video_fec_;
-  bool audio_red_negotiated_ = false;
+  bool video_fec_enabled_ = false;
   std::atomic<FecMode> fec_mode_{FecMode::kAdaptive};
   uint64_t fec_config_version_ = 0;
   bool fec_update_queued_ = false;  // Guarded by stream_senders_mutex_.
@@ -734,7 +633,6 @@ class IceTransportController
   std::atomic<bool> ice_ready_{false};
   std::atomic<bool> dtls_ready_{false};
   std::atomic<bool> media_transport_ready_{false};
-  std::atomic<int64_t> startup_rtt_ms_{0};
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
   std::atomic<int> host_direct_path_state_{-1};
@@ -759,18 +657,10 @@ class IceTransportController
   mutable std::mutex transport_feedback_adapter_mutex_;
   std::unique_ptr<CongestionControl> controller_;
   BitrateProber prober_;
-  std::atomic<size_t> network_overhead_bytes_{28};  // IPv4/UDP before ICE selection.
-  // The socket callbacks count actual wire traffic. The congestion queue
-  // samples these counters, including when no new GCC estimate is emitted.
-  std::atomic<uint64_t> audio_bytes_{0}, control_bytes_{0}, paced_bytes_{0};
-  int64_t traffic_sample_ms_ = -1, last_paced_ms_ = -1;
-  int64_t audio_bps_ = 0, control_bps_ = 0, paced_bps_ = 0;
-  const std::shared_ptr<BulkPacer> bulk_pacer_ = std::make_shared<BulkPacer>();
   TaskQueue bulk_data_queue_{"bulk data", TaskQueue::Precision::kHigh};
   TaskQueue data_queue_{"data channels", TaskQueue::Precision::kHigh};
   std::shared_ptr<TaskQueue> task_queue_cc_;
   std::shared_ptr<TaskQueue> task_queue_pacer_;
-  std::unique_ptr<TaskQueue> task_queue_audio_;
   std::shared_ptr<TaskQueueLockFree> task_queue_encode_;
   std::shared_ptr<TaskQueueLockFree> task_queue_decode_;
   std::shared_ptr<TaskQueueLockFree> task_queue_trans_fb_;
@@ -806,8 +696,6 @@ class IceTransportController
   int applied_probe_limit_bps_ = -1;  // Congestion queue.
   int video_bitrate_limit_bps_ = 0;  // Accessed only on the congestion queue.
   int64_t target_bitrate_ = 0;
-  int64_t audio_reserve_bps_ = 0;  // CC queue, audio bypasses the pacer.
-  int64_t applied_audio_reserve_bps_ = 0;
   int64_t available_transport_bitrate_ = 0;
 };
 }  // namespace minirtc

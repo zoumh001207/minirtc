@@ -17,7 +17,6 @@
 
 namespace minirtc {
 
-inline constexpr char kRelayRetryAttribute[] = "a=x-minirtc-relay-retry:1";
 inline constexpr char kRelayUpgradeAttribute[] = "a=x-minirtc-relay-upgrade:1";
 inline constexpr char kP2pEnhancementAttribute[] =
     "a=x-minirtc-p2p-enhancement:1";
@@ -36,8 +35,6 @@ inline constexpr char kUdpPunchRetryAttribute[] =
 // Allows one offer-anchored attempt when both peers observe stable mappings.
 inline constexpr char kUdpPunchStablePairAttribute[] =
     "a=x-minirtc-udp-punch-stable-pair:1";
-// Short, synchronized ICE checks on original direct pairs only.
-inline constexpr char kLateCheckAttribute[] = "a=x-minirtc-late-check:1";
 // A separate fingerprint advertises DTLS authentication without requesting
 // SRTP from peers that use the standard fingerprint as their media switch.
 inline constexpr char kUdpPunchFingerprintAttribute[] =
@@ -62,11 +59,6 @@ inline bool SupportsUniqueIceAttribute(const std::string& sdp,
   return count == 1 && supported;
 }
 
-inline bool SupportsRelayRetry(const std::string& sdp) {
-  return SupportsUniqueIceAttribute(
-      sdp, "a=x-minirtc-relay-retry:", kRelayRetryAttribute);
-}
-
 inline bool SupportsUdpPunch(const std::string& sdp) {
   return SupportsUniqueIceAttribute(
       sdp, "a=x-minirtc-udp-punch:", kUdpPunchAttribute);
@@ -88,6 +80,26 @@ inline std::optional<bool> ParseAudioDataSrtpCapability(const std::string& sdp) 
   }
   return found;
 }
+struct SrtpNegotiation {
+  bool accept;
+  bool enable_srtp;
+  bool audio_data_srtp;
+};
+
+// Pure SRTP mode decision for one remote SDP. Full encryption requires a
+// local SRTP request, a remote DTLS fingerprint, and the remote audio/data
+// SRTP capability. Without require_full_srtp the legacy fallbacks remain:
+// no fingerprint selects plaintext media, and a fingerprint without the
+// capability encrypts video only.
+inline SrtpNegotiation EvaluateSrtpNegotiation(
+    bool local_enable_srtp, bool remote_has_fingerprint,
+    bool remote_audio_data_capable, bool require_full_srtp) {
+  const bool enable_srtp = local_enable_srtp && remote_has_fingerprint;
+  const bool audio_data_srtp = enable_srtp && remote_audio_data_capable;
+  const bool accept = !require_full_srtp || (enable_srtp && audio_data_srtp);
+  return {accept, enable_srtp, audio_data_srtp};
+}
+
 inline bool SupportsUdpPunchRetry(const std::string& sdp) {
   return SupportsUdpPunch(sdp) &&
          SupportsUniqueIceAttribute(
@@ -100,44 +112,29 @@ inline bool SupportsUdpPunchStablePair(const std::string& sdp) {
                                     kUdpPunchStablePairAttribute);
 }
 
-inline bool SupportsLateCheck(const std::string& sdp) {
-  return SupportsUdpPunch(sdp) &&
-         SupportsUniqueIceAttribute(sdp, "a=x-minirtc-late-check:",
-                                    kLateCheckAttribute);
-}
-
 inline std::string PreserveUdpPunchCapability(const std::string& full,
                                               const std::string& extracted) {
-  if (full.find("a=x-minirtc-relay-retry:") == std::string::npos &&
-      extracted.find("a=x-minirtc-relay-retry:") == std::string::npos &&
-      full.find("a=x-minirtc-udp-punch:") == std::string::npos &&
+  if (full.find("a=x-minirtc-udp-punch:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch:") == std::string::npos &&
       full.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
       extracted.find("a=x-minirtc-udp-punch-retry:") == std::string::npos &&
       full.find("a=x-minirtc-udp-punch-stable-pair:") == std::string::npos &&
-      extracted.find("a=x-minirtc-udp-punch-stable-pair:") == std::string::npos &&
-      full.find("a=x-minirtc-late-check:") == std::string::npos &&
-      extracted.find("a=x-minirtc-late-check:") == std::string::npos)
+      extracted.find("a=x-minirtc-udp-punch-stable-pair:") == std::string::npos)
     return extracted;
   std::istringstream lines(extracted);
   std::string line, result;
   while (std::getline(lines, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.rfind("a=x-minirtc-relay-retry:", 0) != 0 &&
-        line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
+    if (line.rfind("a=x-minirtc-udp-punch:", 0) != 0 &&
         line.rfind("a=x-minirtc-udp-punch-retry:", 0) != 0 &&
-        line.rfind("a=x-minirtc-udp-punch-stable-pair:", 0) != 0 &&
-        line.rfind("a=x-minirtc-late-check:", 0) != 0)
+        line.rfind("a=x-minirtc-udp-punch-stable-pair:", 0) != 0)
       result += line + "\n";
   }
-  if (SupportsRelayRetry(full))
-    result += std::string(kRelayRetryAttribute) + "\n";
   if (SupportsUdpPunch(full)) result += std::string(kUdpPunchAttribute) + "\n";
   if (SupportsUdpPunchRetry(full))
     result += std::string(kUdpPunchRetryAttribute) + "\n";
   if (SupportsUdpPunchStablePair(full))
     result += std::string(kUdpPunchStablePairAttribute) + "\n";
-  if (SupportsLateCheck(full)) result += std::string(kLateCheckAttribute) + "\n";
   return result;
 }
 

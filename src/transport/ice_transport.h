@@ -9,7 +9,6 @@
 
 #include <atomic>
 #include <iostream>
-#include <map>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -40,13 +39,12 @@ class IceTransport {
   enum TraversalType { TP2P = 0, TRelay = 1, TUnknown = 2 };
 
  public:
-  using StatusCallback = std::function<void(std::string, const std::string&, MiniRtcIceFailure)>;
   IceTransport(
       std::shared_ptr<SystemClock> clock, bool offer_peer,
       std::string& transmission_id, std::string& user_id,
       std::string& remote_user_id,
       std::shared_ptr<SignalSender> ice_ws_transmission,
-      StatusCallback on_ice_status_change,
+      std::function<void(std::string, const std::string&)> on_ice_status_change,
       void* user_data);
   ~IceTransport();
 
@@ -71,6 +69,13 @@ class IceTransport {
     direct_policy_ = policy;
     direct_error_ = std::move(error);
   }
+  // Reject remote SDPs that cannot negotiate full SRTP. Direct sessions
+  // enforce this regardless of the flag.
+  void SetRequireFullSrtp(bool require) { require_full_srtp_ = require; }
+  // True after NegotiateSrtp refused a peer under the full-SRTP policy, so
+  // callers can report MiniRtcConnectionCryptoUnsupported instead of a
+  // generic failure.
+  bool CryptoPolicyRejected() const { return crypto_policy_rejected_; }
   int InitIceTransmission(const IceServerConfiguration& ice_config);
 
   int DestroyIceTransmission();
@@ -144,9 +149,6 @@ class IceTransport {
   int SendAnswer();
 
   int AddVideoStream(const std::string& stream_id);
-  void SetAudioReceiveChannels(const std::map<std::string, int>& channels) {
-    audio_receive_channels_ = channels;
-  }
   int AddAudioStream(const std::string& stream_id, MiniRtcAudioContentType content_type);
   int AddDataStream(const std::string& stream_id, bool reliable);
 
@@ -182,10 +184,9 @@ class IceTransport {
 
  private:
   void OnIceStateChange(NiceAgent* agent, guint stream_id, guint component_id,
-                        NiceComponentState state, MiniRtcIceFailure failure);
+                        NiceComponentState state, gpointer user_ptr);
 
   void OnNewLocalCandidate(NiceAgent* agent, NiceCandidate* candidate);
-  void SendLocalCandidateLocked(const std::string& sdp);
 
   void OnGatheringDone(NiceAgent* agent, guint stream_id, gpointer user_ptr);
 
@@ -198,14 +199,11 @@ class IceTransport {
   void OnReceiveBuffer(NiceAgent* agent, guint stream_id, guint component_id,
                        guint size, gchar* buffer, gpointer user_ptr);
 
-  int OnDtlsHandshakeDone(gpointer user_ptr);
-  void MaybeReportSecureReady();
+  void OnDtlsHandshakeDone(gpointer user_ptr);
 
   bool ParseRtcpPacket(const uint8_t* buffer, size_t size,
                        RtcpPacketInfo* rtcp_packet_info);
   bool HandleExtendedReport(const RtcpCommonHeader& block);
-  std::atomic<int64_t> last_media_us_{0};
-  std::atomic<double> last_rtt_ms_{-1};
   ReceiverRtt receiver_rtt_;
   uint32_t receiver_rtt_ssrc_ = 0;
 
@@ -237,14 +235,16 @@ class IceTransport {
   bool use_trickle_ice_ = true;
   bool use_reliable_ice_ = false;
   bool using_network_proxy_ = false;
-  MiniRtcTurnMode turn_mode_ = MiniRtcTurnDisabled;
+  MiniRtcTurnMode turn_mode_ = MiniRtcTurnMode::MiniRtcTurnDisabled;
   bool enable_srtp_ = true;
+  bool require_full_srtp_ = false;
+  bool crypto_policy_rejected_ = false;
   bool audio_data_srtp_enabled_ = false;
-  MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentTypeScreenContent;
+  MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentType::ScreenContent;
   MiniRtcVideoQuality video_quality_ = MiniRtcVideoQualityHigh;
   int video_frame_rate_ = 60;
   MiniRtcVideoDegradationPreference video_degradation_preference_ =
-      MiniRtcVideoDegradationPreferenceMaintainResolution;
+      MiniRtcVideoDegradationPreference::MaintainResolution;
 
   std::vector<std::string> video_stream_ids_;
   std::vector<std::pair<std::string, MiniRtcAudioContentType>> audio_stream_ids_;
@@ -261,7 +261,6 @@ class IceTransport {
   std::map<std::string, uint32_t> video_receivers_ssrc_;
   std::map<std::string, uint32_t> video_receivers_rtx_ssrc_;
   std::map<std::string, uint32_t> audio_receivers_ssrc_;
-  std::map<std::string, int> audio_receive_channels_;
   std::map<std::string, uint32_t> data_receivers_ssrc_;
   std::map<std::string, bool> remote_data_stream_reliable_;
 
@@ -282,8 +281,6 @@ class IceTransport {
   std::string local_ice_username_ = "";
   std::unordered_set<std::string> seen_local_candidate_sdps_;
   std::mutex local_candidate_mutex_;
-  bool hold_local_candidates_ = false;
-  std::vector<std::string> pending_local_candidates_;
   std::unordered_set<std::string> remote_candidate_keys_;
   std::vector<IceCandidateSignal> pending_remote_candidates_;
   bool local_gathering_done_sent_ = false;
@@ -313,7 +310,7 @@ class IceTransport {
   OnReceiveAudio on_receive_audio_ = nullptr;
   OnReceiveData on_receive_data_ = nullptr;
 
-  StatusCallback on_ice_status_change_ =
+  std::function<void(std::string, const std::string&)> on_ice_status_change_ =
       nullptr;
 
   std::function<void(const char*, const size_t, MiniRtcTraversalMode,
@@ -329,10 +326,10 @@ class IceTransport {
  private:
   rtp::PAYLOAD_TYPE prefered_video_payload_type_;
   bool remote_capabilities_got_ = false;
+  rtp::PAYLOAD_TYPE remote_prefered_audio_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   rtp::PAYLOAD_TYPE remote_prefered_data_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   rtp::PAYLOAD_TYPE negotiated_video_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   rtp::PAYLOAD_TYPE negotiated_audio_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
-  std::atomic<bool> audio_red_negotiated_{false};
   rtp::PAYLOAD_TYPE negotiated_data_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   std::optional<uint8_t> video_abs_send_time_ext_id_;
   std::optional<uint8_t> video_abs_recv_time_ext_id_;
